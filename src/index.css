@@ -1,0 +1,84 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+    scroll-snap-type: y proximity; /* 首页两屏：轻轻吸附到粒子树 / 加工区 */
+  }
+  body {
+    @apply bg-night text-paper font-sans antialiased;
+    /* 极淡的噪点 */
+    background-image: radial-gradient(rgba(207, 224, 255, 0.022) 1px, transparent 1px);
+    background-size: 7px 7px;
+  }
+  ::selection {
+    background: rgba(127, 176, 255, 0.35);
+  }
+}
+
+@keyframes petal-fall {
+  0% { transform: translate3d(0, -10vh, 0) rotate(0deg); opacity: 0; }
+  10% { opacity: 1; }
+  90% { opacity: 1; }
+  100% { transform: translate3d(var(--drift, 60px), 110vh, 0) rotate(var(--spin, 300deg)); opacity: 0; }
+}
+@keyframes bloom {
+  0%, 100% { transform: scale(0.85) rotate(0deg); opacity: 0.55; }
+  50% { transform: scale(1.05) rotate(36deg); opacity: 1; }
+}
+@keyframes fade-up {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes shimmer {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(100%); }
+}
+
+.petal { animation: petal-fall linear infinite; }
+.bloom { animation: bloom 2.4s ease-in-out infinite; }
+.fade-up { animation: fade-up 0.7s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.shimmer::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(251, 248, 243, 0.55), transparent);
+  animation: shimmer 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .petal, .bloom, .fade-up, .shimmer::after { animation: none !important; }
+  .petal { display: none; }
+}
+
+/* 细线滑杆：1px 的轨道，已走过的部分是蓝光，圆点带一圈微光 */
+.range-glow {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  height: 28px;
+  cursor: pointer;
+}
+.range-glow::-webkit-slider-runnable-track {
+  height: 1px;
+  background: linear-gradient(to right, #7fb0ff calc(var(--v) * 100%), rgba(251, 248, 243, 0.14) calc(var(--v) * 100%));
+}
+.range-glow::-moz-range-track { height: 1px; background: rgba(251, 248, 243, 0.14); }
+.range-glow::-moz-range-progress { height: 1px; background: #7fb0ff; }
+.range-glow::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 11px; height: 11px; margin-top: -5px;
+  border-radius: 50%;
+  background: #cfe0ff;
+  box-shadow: 0 0 0 3px rgba(127, 176, 255, 0.18), 0 0 12px rgba(127, 176, 255, 0.7);
+  transition: transform 0.15s;
+}
+.range-glow:active::-webkit-slider-thumb { transform: scale(1.25); }
+.range-glow::-moz-range-thumb {
+  width: 11px; height: 11px; border: 0; border-radius: 50%;
+  background: #cfe0ff;
+  box-shadow: 0 0 0 3px rgba(127, 176, 255, 0.18), 0 0 12px rgba(127, 176, 255, 0.7);
+}
+.range-glow:focus-visible { outline: 1px solid rgba(127, 176, 255, 0.6); outline-offset: 4px; }
