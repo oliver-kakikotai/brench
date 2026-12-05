@@ -124,8 +124,8 @@ export default function ParticleTree({ className = '', onStop }) {
     resize();
 
     const N = EFFECTS.length, STEP = (Math.PI * 2) / N;
-    // prog：以“屏”为单位的滑动位置。0 = 首页，1..N = 第 i 个滤镜，N+1 = 加工区
-    const readScroll = () => { progTarget = clamp(window.scrollY / window.innerHeight, 0, N + 1.5); };
+    // prog：以“屏”为单位的滑动位置。0 = 首页，1..N = 第 i 个滤镜（最后一格就是页面底部）
+    const readScroll = () => { progTarget = clamp(window.scrollY / window.innerHeight, 0, N); };
     readScroll();
     prog = progTarget;
 
@@ -136,36 +136,52 @@ export default function ParticleTree({ className = '', onStop }) {
     let crownY = 0, crownN = 0;
     for (const q of ps) if (q.y < minY + (1 - minY) * 0.45) { crownY += q.y; crownN++; }
     crownY = crownN ? crownY / crownN : CY - 0.15;
+    const crownLow = minY + (1 - minY) * 0.5;
+    const fogAt = (k) => clamp((k - 1.15) / 1.3, 0.06, 1); // k 越大越近
     const camAt = (pr) => {
       const e = smooth(0, 1, clamp(pr, 0, 1));
       return {
         theta: e * 0.9 + clamp(pr - 1, 0, N - 1) * STEP,
-        camD: D0 + (CLOSE - D0) * e,
+        camD: D0 + (CLOSE - 0.05 - D0) * e, // 镜头快要贴到倒过来的树冠上
         focusY: CY + (crownY - CY) * e,
-        focusS: cyS + (H * 0.46 - cyS) * e,
+        focusS: cyS + (H * 0.5 - cyS) * e,
+        // 推近时镜头升高、低头看：俯视 0° → 30°，之后保持；途中画面带一点倾斜，到树冠回正
+        // 树倒下来：树冠朝左下、朝镜头扑过来，树干朝右后方远去
+        pitch: e * Math.PI * 0.56, // 约 100°：过了正对镜头，再往下一点
+        swing: e * 0.5,           // 约 29°：树冠偏向左边，树根偏向右边
+        // 镜头升到树冠高度：树往画面下方沉，树干慢慢滑出画面（窄屏更高，要放得更大才出得去）
+        // 放大提前发生：前半段就推近，树根、地平线被甩出画面
+        zoom: 1 + smooth(0, 0.6, clamp(pr, 0, 1)) * (W < 640 ? 0.75 : 0.45),
+        e,
+        roll: Math.sin(Math.PI * e) * 0.22 * (pr < 1 ? 1 : 0),
       };
     };
-    let cosT = 1, sinT = 0, camD = D0, focusY = CY, focusS = 0, disp = 0;
+    let cosT = 1, sinT = 0, camD = D0, focusY = CY, focusS = 0, disp = 0, cosP = 1, sinP = 0, cosS = 1, sinS = 0, cosR = 1, sinR = 0, zoom = 1, ce = 0;
     const setCamera = (t) => {
       const c = camAt(prog);
       // 首页时轻轻摆动；推近之后角度严格对应格子（和拍下的“照片”对齐）
       const idle = reduce ? 0 : Math.sin(t * 0.12) * 0.35 * (1 - smooth(0, 0.6, prog));
       cosT = Math.cos(c.theta + idle); sinT = Math.sin(c.theta + idle);
       camD = c.camD; focusY = c.focusY; focusS = c.focusS; disp = 0;
+      cosP = Math.cos(c.pitch); sinP = Math.sin(c.pitch); cosS = Math.cos(c.swing); sinS = Math.sin(c.swing); cosR = Math.cos(c.roll); sinR = Math.sin(c.roll); zoom = c.zoom; ce = c.e;
     };
     const project = (x, y, z, vx = 0, vy = 0, vz = 0) => {
       const dx = x - 0.5;
       let xr = dx * cosT - z * sinT, zr = dx * sinT + z * cosT, yr = y - focusY;
       xr += vx * disp; yr += vy * disp; zr += vz * disp;
-      const depth = camD - zr;
+      // 俯视：绕经过焦点的水平轴转（高处离镜头更近，近处的东西落到画面下方）
+      const yp = yr * cosP + zr * sinP, zp0 = zr * cosP - yr * sinP;
+      // 再绕竖直轴偏一点：靠近镜头的树冠往左，远处的树根往右
+      const xs = xr * cosS - zp0 * sinS, zp = zp0 * cosS + xr * sinS;
+      const depth = camD - zp;
       if (depth < 0.06) return null;
-      const k = D0 / depth;
-      return [cxS + xr * scale * k, focusS + yr * scale * k, k];
+      const k = D0 / depth, sx = xs * scale * zoom * k, sy = yp * scale * zoom * k;
+      return [cxS + sx * cosR - sy * sinR, focusS + sx * sinR + sy * cosR, k];
     };
 
     // —— 把树在第 i 格的样子拍成“照片”：天空 + 深色枝干 ——
     const snapshot = (i) => {
-      const cam = camAt(i), c = Math.cos(cam.theta), sn = Math.sin(cam.theta);
+      const cam = camAt(i), c = Math.cos(cam.theta), sn = Math.sin(cam.theta), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch), cS = Math.cos(cam.swing), sS = Math.sin(cam.swing);
       const k0 = Math.min(1, 900 / Math.max(boxW, H));
       const w = Math.round(boxW * k0), h = Math.round(H * k0);
       const cvs = document.createElement('canvas'); cvs.width = w; cvs.height = h;
@@ -174,20 +190,25 @@ export default function ParticleTree({ className = '', onStop }) {
       sky.addColorStop(0, '#b9c6d3'); sky.addColorStop(1, '#e3e8ec');
       g.fillStyle = sky; g.fillRect(0, 0, w, h);
       const pj = (x, y, z) => {
-        const dx = x - 0.5, xr = dx * c - z * sn, zr = dx * sn + z * c, dep = cam.camD - zr;
+        const dx = x - 0.5, xr = dx * c - z * sn, zr0 = dx * sn + z * c, yr = y - cam.focusY;
+        const yp = yr * cp + zr0 * sp, zr1 = zr0 * cp - yr * sp, xs = xr * cS - zr1 * sS, zr = zr1 * cS + xr * sS, dep = cam.camD - zr;
         if (dep < 0.06) return null;
         const kk = D0 / dep;
-        return [(cxS - boxX + xr * scale * kk) * k0, (cam.focusS + (y - cam.focusY) * scale * kk) * k0, kk];
+        return [(cxS - boxX + xs * scale * cam.zoom * kk) * k0, (cam.focusS + yp * scale * cam.zoom * kk) * k0, kk];
       };
       g.lineCap = 'round'; g.strokeStyle = '#1e1c1b';
       for (const sg of segs) {
         const a = pj(sg.x1, sg.y1, sg.z1), b = pj(sg.x2, sg.y2, sg.z2);
         if (!a || !b) continue;
+        const ga = (1 - cam.e + cam.e * fogAt(a[2])) * (1 - 0.85 * smooth(0.15, 0.75, cam.e) * smooth(crownLow, 1, Math.min(sg.y1, sg.y2))); // 树干藏在树冠后面
+        if (ga < 0.03) continue;
+        g.globalAlpha = ga;
         g.lineWidth = Math.max(0.6, sg.w * scale * k0 * a[2] * 1.1);
         g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke();
       }
+      g.globalAlpha = 1;
       g.fillStyle = 'rgba(30,28,27,0.55)';
-      for (let j = 0; j < ps.length; j += 3) { const q = pj(ps[j].x, ps[j].y, ps[j].z); if (q) g.fillRect(q[0], q[1], 1.2 * Math.min(2, q[2] / 2), 1.2 * Math.min(2, q[2] / 2)); }
+      for (let j = 0; j < ps.length; j += 3) { if (cam.e > 0.5 && ps[j].root > 0) continue; const q = pj(ps[j].x, ps[j].y, ps[j].z); if (q && (cam.e < 0.5 || fogAt(q[2]) > ((j * 0.618) % 1))) g.fillRect(q[0], q[1], 1.2 * Math.min(2, q[2] / 2), 1.2 * Math.min(2, q[2] / 2)); }
       return cvs;
     };
     const fxCv = fxRef.current, fxCtx = fxCv.getContext('2d');
@@ -204,6 +225,7 @@ export default function ParticleTree({ className = '', onStop }) {
           if (!cache.has(want)) {
             const fx = EFFECTS[want - 1];
             const src = makeSource(snapshot(want), 900);
+            src.noML = true; // 首页不加载识别模型
             cache.set(want, { fx, src, p: defaultsOf(fx), state: {} });
           }
           const e = cache.get(want);
@@ -246,7 +268,7 @@ export default function ParticleTree({ className = '', onStop }) {
       // 树根的蓝色微光（呼吸）
       const root = project(0.5, 1.0, 0);
       const breath = 0.75 + 0.25 * Math.sin(t * 0.8);
-      const glowA = alive * treeA;
+      const glowA = alive * treeA * (1 - smooth(0.05, 0.4, ce));
       if (root && glowA > 0.01) {
         const [rx, ry, rk] = root;
         const R = scale * 0.32 * Math.min(3, rk);
@@ -281,11 +303,14 @@ export default function ParticleTree({ className = '', onStop }) {
         sx += p.dx; sy += p.dy;
         const tw = reduce ? 1 : 0.75 + 0.25 * Math.sin(t * 1.7 + p.ph * 3);
         // 消散时粒子带上一点蓝色，像光尘
-        const glow = Math.max(p.root, Math.min(1, Math.hypot(p.dx, p.dy) / 10));
+        const glow = Math.max(p.root * (1 - ce), Math.min(1, Math.hypot(p.dx, p.dy) / 10)); // 树根的蓝色只在站立时有
         const cr = Math.round(232 + (BLUE[0] - 232) * glow), cg = Math.round(228 + (BLUE[1] - 228) * glow), cb = Math.round(220 + (BLUE[2] - 220) * glow);
-        const size = p.r * clamp(k, 0.6, 3.2);
-        const depthFade = clamp(k / 1.2, 0.35, 1); // 远处的粒子更淡，有景深
-        ctx.fillStyle = `rgba(${cr},${cg},${cb},${p.a * tw * alive * depthFade * treeA})`;
+        const size = p.r * clamp(Math.pow(k, 1 + 0.5 * ce), 0.5, 4.2);
+        // 远处的粒子更淡，有景深；树倒下后加一层夜雾：远处的树干、树根沉进暗处，近处的树冠最亮
+        const depthFade = clamp(k / 1.2, 0.35, 1) * (1 - ce + ce * fogAt(k));
+        const outB = (p.root > 0 ? 1 - smooth(0.2, 0.6, ce) : 1) * (1 - 0.85 * smooth(0.15, 0.75, ce) * smooth(crownLow, 1, p.y)); // 树倒下后，树干往右后方远去、树根消失
+        if (outB < 0.02) continue;
+        ctx.fillStyle = `rgba(${cr},${cg},${cb},${p.a * tw * alive * depthFade * treeA * outB})`;
         ctx.fillRect(sx, sy, size, size);
       }
 
@@ -307,7 +332,7 @@ export default function ParticleTree({ className = '', onStop }) {
           const px = cur.x1 + (cur.x2 - cur.x1) * u, py = cur.y1 + (cur.y2 - cur.y1) * u, pz = cur.z1 + (cur.z2 - cur.z1) * u;
           const hh = 1 - py;
           const pr = project(px + Math.sin(t * 0.5 + py * 2.2) * hh * hh * 0.012, py, pz);
-          const fade = (sp.dead ? 0 : Math.min(1, cur.w * 90 + 0.15)) * alive * treeA;
+          const fade = (sp.dead ? 0 : Math.min(1, cur.w * 90 + 0.15)) * alive * treeA * (1 - ce * smooth(crownLow, 1, py));
           if (pr) {
             const sx = pr[0], sy = pr[1];
             sp.trail.push([sx, sy]);

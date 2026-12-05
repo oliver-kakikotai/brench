@@ -26,3 +26,8 @@ dist-ssr
 # secrets
 .env
 .env.*
+
+# large model / wasm assets (run: npm run setup:models)
+public/mediapipe/
+public/ort/
+public/models/

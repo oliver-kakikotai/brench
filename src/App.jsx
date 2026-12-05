@@ -168,7 +168,7 @@ function Studio({ source, onFile, onSample, onClear, error, fxId, setFxId, sheet
 
   // 渲染循环
   useEffect(() => {
-    if (!source) return undefined;
+    if (!source || !sheet) return undefined; // 浮层关着时不渲染
     const cv = canvasRef.current;
     if (cv.width !== source.w || cv.height !== source.h) { cv.width = source.w; cv.height = source.h; }
     const ctx = cv.getContext('2d');
@@ -183,7 +183,7 @@ function Studio({ source, onFile, onSample, onClear, error, fxId, setFxId, sheet
     };
     frame();
     return () => cancelAnimationFrame(raf);
-  }, [fx, p, source]);
+  }, [fx, p, source, sheet]);
 
   const setParam = (k, v) => setParams((all) => ({ ...all, [fxId]: { ...all[fxId], [k]: v } }));
 
@@ -223,19 +223,17 @@ function Studio({ source, onFile, onSample, onClear, error, fxId, setFxId, sheet
   return (
     <section
       id="studio"
-      className={sheet
-        // 从某一格点「用这个效果」：加工区直接在当前位置浮出来，关掉就回到那棵树
-        ? 'fixed inset-0 z-30 h-[100dvh] overflow-y-auto lg:overflow-hidden flex flex-col pt-16 bg-night/95 backdrop-blur-md fade-up'
-        : 'relative z-10 min-h-[100dvh] lg:h-[100dvh] snap-start flex flex-col pt-16 bg-night'}
+      // 加工区只以浮层出现：在某一格点「用这个效果」，就在当前位置浮出来，关掉回到那棵树。
+      // 关着时只是隐藏（不卸载），照片和调好的参数都留着。
+      className={sheet ? 'fixed inset-0 z-30 h-[100dvh] overflow-y-auto lg:overflow-hidden flex flex-col pt-16 bg-night/95 backdrop-blur-md fade-up' : 'hidden'}
+      aria-hidden={!sheet}
     >
-      {sheet && (
-        <div className="absolute top-0 inset-x-0 h-16 px-6 sm:px-10 flex items-center justify-between">
-          <span className="font-mono text-[10px] tracking-[0.35em] text-glow/70">STUDIO · {fx.name.toUpperCase()}</span>
-          <button onClick={onClose} aria-label="关闭，回到粒子树" className="flex items-center gap-2 text-xs tracking-[0.2em] text-paper/60 hover:text-glow-soft transition-colors">
-            回到树 <X size={16} strokeWidth={1.5} />
-          </button>
-        </div>
-      )}
+      <div className="absolute top-0 inset-x-0 h-16 px-6 sm:px-10 flex items-center justify-between">
+        <span className="font-mono text-[10px] tracking-[0.35em] text-glow/70">STUDIO · {fx.name.toUpperCase()}</span>
+        <button onClick={onClose} aria-label="关闭，回到粒子树" className="flex items-center gap-2 text-xs tracking-[0.2em] text-paper/60 hover:text-glow-soft transition-colors">
+          回到树 <X size={16} strokeWidth={1.5} />
+        </button>
+      </div>
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row border-t border-paper/10">
         {/* 画布 / 照片输入窗口 */}
         <div className="flex-1 lg:min-h-0 flex items-center justify-center p-4 sm:p-8 relative">
@@ -308,7 +306,7 @@ function Studio({ source, onFile, onSample, onClear, error, fxId, setFxId, sheet
   );
 }
 
-/* ---------- 入口：同一页——粒子树 → 往下滑，树每转一格是一个滤镜 → 加工区 ---------- */
+/* ---------- 入口：同一页——粒子树 → 往下滑，树每转一格是一个滤镜 → 「用这个效果」打开加工区浮层 ---------- */
 export default function App() {
   const [source, setSource] = useState(null);
   const [fxId, setFxId] = useState(EFFECTS[0].id);
@@ -351,7 +349,6 @@ export default function App() {
 
       <Hero />
       {EFFECTS.map((f, i) => <FxStop key={f.id} fx={f} i={i} n={EFFECTS.length} onUse={useFx} />)}
-      {sheet && <div className="h-[100dvh]" aria-hidden="true" /> /* 占位：页面长度不变，关掉浮层后位置不跳 */}
       <Studio
         sheet={sheet}
         onClose={() => setSheet(false)}

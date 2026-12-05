@@ -1,3 +1,5 @@
+import { requestDepth } from './depthMap.js';
+import { requestPersonMask } from './personMask.js';
 // 视觉效果引擎：全部在浏览器 Canvas 里运算，不需要服务器。
 // 每个效果：{ id, name, zh, animated, params, render({ ctx, src, t, p, state }) }
 // src = { canvas, w, h, data, gray }  gray: Float32Array 0..1
@@ -1428,126 +1430,177 @@ function skyAt(stops, v) {
   return stops[stops.length - 1][1];
 }
 
+// 逐像素的盒式模糊（横竖各一次，两遍 ≈ 高斯）
+function boxBlur(src, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  r = Math.max(1, Math.round(r));
+  for (let y = 0; y < h; y++) {
+    let s = 0; const o = y * w;
+    for (let x = -r; x <= r; x++) s += src[o + clamp(x, 0, w - 1)];
+    for (let x = 0; x < w; x++) { tmp[o + x] = s / (2 * r + 1); s += src[o + Math.min(w - 1, x + r + 1)] - src[o + Math.max(0, x - r)]; }
+  }
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let y = -r; y <= r; y++) s += tmp[clamp(y, 0, h - 1) * w + x];
+    for (let y = 0; y < h; y++) { out[y * w + x] = s / (2 * r + 1); s += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x]; }
+  }
+  return out;
+}
+
+// 闪光灯的“昼转夜”：不再先找出天空区域（真实照片里天空常被树冠切碎、有云、和建筑相接，很容易判断错），
+// 而是逐像素地看：
+// · 比整张照片的“亮暗分界”更亮的 → 天空（变成夜空，保留云的明暗）
+// · 比分界暗的 → 天空前面的东西（树、建筑）；越靠近闪光点、越有纹理、越被天空包围（细枝），越容易被烧成白光
 function buildFlash(src, p) {
-  const { w, h, data } = src;
+  const { w, h, data, gray } = src;
+  const N = w * h;
   const r = seeded(Math.floor(src.id * 1e6) + 7);
+  // 亮暗分界：Otsu 阈值（树 / 天空 两群），用户可以用「天空」滑杆推一推
+  const hist = new Float32Array(64);
+  for (let i = 0; i < N; i += 3) hist[Math.min(63, (gray[i] * 64) | 0)]++;
+  let tot = 0, sumAll = 0;
+  for (let k = 0; k < 64; k++) { tot += hist[k]; sumAll += k * hist[k]; }
+  let wB = 0, sB = 0, best = -1, th = 32;
+  for (let k = 0; k < 64; k++) {
+    wB += hist[k]; if (!wB) continue;
+    const wF = tot - wB; if (!wF) break;
+    sB += k * hist[k];
+    const mB = sB / wB, mF = (sumAll - sB) / wF, v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > best) { best = v; th = k; }
+  }
+  const T0 = clamp((th + 0.5) / 64 - (p.sky - 0.5) * 0.3, 0.15, 0.92);
+  // 局部背景：大范围模糊。像素比它的背景暗很多 → 天空前面的细枝（即使整体偏亮）
+  const bgL = boxBlur(boxBlur(gray, w, h, Math.max(w, h) / 60), w, h, Math.max(w, h) / 60);
+  // 平坦度：小范围的亮度方差。又平、又不比周围暗、只是稍微偏暗的地方（天空上暗下亮的渐变）也算天空
+  const rs = Math.max(2, Math.max(w, h) / 150);
+  const g2 = new Float32Array(N); for (let i = 0; i < N; i++) g2[i] = gray[i] * gray[i];
+  const mL = boxBlur(gray, w, h, rs), mL2 = boxBlur(g2, w, h, rs);
+  // 局部天空亮度：每格最亮处，再向四周取最大、平滑插值。和它差不多亮的像素就是天空
+  // （树冠缝隙里的天空、天空本身的明暗渐变都能认出来；大块的暗物体里面没有亮处，不会被认成天空）
+  const ec = Math.max(4, Math.round(Math.max(w, h) / 70)), ecw = Math.ceil(w / ec), ech = Math.ceil(h / ec);
+  const emx = new Float32Array(ecw * ech);
+  for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) { const c = ((y / ec) | 0) * ecw + ((x / ec) | 0); if (gray[y * w + x] > emx[c]) emx[c] = gray[y * w + x]; }
+  const emd = new Float32Array(ecw * ech);
+  for (let cy = 0; cy < ech; cy++) for (let cx = 0; cx < ecw; cx++) {
+    let m = 0;
+    for (let b = -1; b <= 1; b++) for (let a = -1; a <= 1; a++) { const x = cx + a, y = cy + b; if (x >= 0 && y >= 0 && x < ecw && y < ech) m = Math.max(m, emx[y * ecw + x]); }
+    emd[cy * ecw + cx] = m;
+  }
+  const envAt = (x, y) => {
+    const fx = clamp(x / ec - 0.5, 0, ecw - 1), fy = clamp(y / ec - 0.5, 0, ech - 1), x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(ecw - 1, x0 + 1), y1 = Math.min(ech - 1, y0 + 1), tx = fx - x0, ty = fy - y0;
+    return (emd[y0 * ecw + x0] * (1 - tx) + emd[y0 * ecw + x1] * tx) * (1 - ty) + (emd[y1 * ecw + x0] * (1 - tx) + emd[y1 * ecw + x1] * tx) * ty;
+  };
+  const Tlow = T0 - 0.15;
+  const skyA = new Float32Array(N), tex = new Float32Array(N);
+  for (let y = 0; y < h; y++) {
+    const T = T0 + 0.07 * smooth(0.55, 1, y / h); // 画面下方更不容易被当成天空（地面、白墙）
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x, L = gray[i];
+      const dark = smooth(0.03, 0.1, bgL[i] - L);     // 比周围暗：细枝
+      const vr = mL2[i] - mL[i] * mL[i], flat = 1 - smooth(0.0005, 0.003, vr);
+      const bright = smooth(T - 0.035, T + 0.035, L);
+      const flatSky = flat * smooth(T - 0.24, T - 0.12, L);
+      const E = envAt(x, y);
+      const envSky = smooth(E - 0.13, E - 0.06, L) * smooth(Tlow - 0.05, Tlow + 0.05, E);
+      skyA[i] = Math.max(bright, flatSky, envSky) * (1 - dark * smooth(T - 0.05, T + 0.1, bgL[i]));
+      tex[i] = (1 - flat) * smooth(0.002, 0.012, vr) * smooth(0.4, 0.75, y / h);
+    }
+  }
+  // 画面下半部有纹理的亮处（海面反光、亮的地面）不算天空，免得斑驳——
+  // 但只在四周大多不是天空的地方这样做；被天空包围的枝干边缘不受影响
+  const skyW0 = boxBlur(boxBlur(skyA, w, h, Math.max(w, h) / 30), w, h, Math.max(w, h) / 30);
+  for (let i = 0; i < N; i++) skyA[i] *= 1 - tex[i] * (1 - smooth(0.4, 0.62, skyW0[i]));
+  // 地面线：画面下半部第一条“几乎没有天空”的横带（建筑、地面）。它以下的亮处（晒亮的路面）不再算天空
+  const rowSky = new Float32Array(h);
+  for (let y = 0; y < h; y++) { let n = 0, c = 0; for (let x = 0; x < w; x += 3) { n += skyA[y * w + x]; c++; } rowSky[y] = n / c; }
+  let ground = h + 1;
+  const band = Math.max(3, Math.round(h * 0.03));
+  for (let y = Math.round(h * 0.45); y < h - band; y++) {
+    let m = 0; for (let k = 0; k < band; k++) m += rowSky[y + k];
+    if (m / band < 0.3) { ground = y; break; } // 一整条横带里天空不到三成：建筑、地面
+  }
+  if (ground < h) for (let y = ground; y < h; y++) { const f = 1 - smooth(ground, ground + band * 2, y); for (let x = 0; x < w; x++) skyA[y * w + x] *= f; }
+  // 被天空包围的程度（细枝、树冠边缘）和纹理
+  const skyNear = boxBlur(boxBlur(skyA, w, h, Math.max(w, h) / 90), w, h, Math.max(w, h) / 90);
+  // 剪影程度：四周大范围里有多少天空。只有衬着天空的东西会被烧白，地面、海面只被照亮
+  const skyWide = boxBlur(boxBlur(skyA, w, h, Math.max(w, h) / 35), w, h, Math.max(w, h) / 35);
+  const sil = new Float32Array(N);
+  // 地面：越靠近镜头（画面越下方）被闪光照得越亮，往地平线暗下去（gT = 离地面线的远近 0~1）
+  const gW = new Float32Array(h), gT = new Float32Array(h);
+  if (ground < h) for (let y = 0; y < h; y++) { gW[y] = smooth(ground - band, ground + band * 2, y); gT[y] = clamp((y - ground) / Math.max(1, h - ground)); }
+  for (let y = 0; y < h; y++) {
+    const gf = ground < h ? 1 - smooth(ground - band * 2, ground, y) : 1; // 地面线以下不当剪影（只被照亮，不被烧白）
+    for (let x = 0; x < w; x++) { const i = y * w + x; sil[i] = smooth(0.03, 0.22, skyWide[i]) * gf; }
+  }
+  // 树干：从衬着天空的树冠出发，顺着连在一起的深色、窄的部分往下找（树干），一直到地面。
+  // 连着的就是同一棵树，整棵都会被烧白；宽的深色带（建筑、大片阴影）不会被顺下去
+  const trunk = new Uint8Array(N);
+  {
+    const darkT = Math.min(0.5, T0 - 0.12), maxW = Math.round(w * 0.16);
+    const yEnd = ground < h ? Math.min(h, Math.round(ground + (h - ground) * 0.45)) : h;
+    const isDark = (i) => skyA[i] < 0.5 && gray[i] < darkT;
+    const seedEnd = ground < h ? ground - h * 0.18 : h; // 地平线附近（远处的树林）不当起点
+    for (let i = 0; i < N; i++) if (skyA[i] < 0.5 && sil[i] > 0.5 && (i / w | 0) < seedEnd) trunk[i] = 1; // 种子：树冠剪影
+    let prevW = new Int32Array(w).fill(w), curW = new Int32Array(w);
+    for (let y = 1; y < yEnd; y++) {
+      const o = y * w, up = o - w, side = y % 3 === 0;
+      for (let x = 1; x < w - 1; x++) {
+        const i = o + x;
+        if (trunk[i] || !isDark(i)) continue;
+        if (trunk[up + x] || (side && (trunk[up + x - 1] || trunk[up + x + 1]))) trunk[i] = 1;
+      }
+      // 同一行里，窄的深色段只要碰到一点，就整段填满（整根树干的宽度）
+      // 宽度不能突然变宽很多：树干是慢慢变粗的，碰到建筑会一下子变宽
+      curW.fill(0);
+      for (let x = 0; x < w;) {
+        if (!isDark(o + x)) { x++; continue; }
+        let e = x, hit = false, pw = 0;
+        while (e < w && isDark(o + e)) { if (trunk[o + e]) { hit = true; pw = Math.max(pw, prevW[e]); } e++; }
+        const rw = e - x;
+        if (hit && rw < maxW && rw < Math.max(pw * 1.8, w * 0.02)) for (let k = x; k < e; k++) { trunk[o + k] = 1; curW[k] = rw; }
+        else if (hit) for (let k = x; k < e; k++) if (trunk[o + k]) curW[k] = pw;
+        x = e;
+      }
+      for (let x = 0; x < w; x++) if (trunk[o + x] && !curW[x]) curW[x] = w; // 树冠里的种子：不限制
+      [prevW, curW] = [curW, prevW];
+    }
+  }
   const cs = Math.max(4, Math.round(Math.max(w, h) / 60));
   const { d, cols, rows } = densityMap(src, cs, cs);
-  const nC = cols * rows;
-  // 每格平均颜色
-  const cm = new Float32Array(nC * 3), cn = new Float32Array(nC);
-  for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) {
-    const c = Math.min(rows - 1, (y / cs) | 0) * cols + Math.min(cols - 1, (x / cs) | 0), k = (y * w + x) * 4;
-    cm[c * 3] += data[k]; cm[c * 3 + 1] += data[k + 1]; cm[c * 3 + 2] += data[k + 2]; cn[c]++;
-  }
-  for (let c = 0; c < nC; c++) { const n = cn[c] || 1; cm[c * 3] /= n; cm[c * 3 + 1] /= n; cm[c * 3 + 2] /= n; }
-  const lumC = (c) => (cm[c * 3] * 0.299 + cm[c * 3 + 1] * 0.587 + cm[c * 3 + 2] * 0.114) / 255;
-  // 天空：从顶部开始，向明亮、平滑的格子漫延
-  const sky = new Uint8Array(nC), stack = [];
-  let skyFloor = 0;
-  const cand = (c) => lumC(c) > 0.28 && lumC(c) > skyFloor && d[c] < 0.3;
-  // 种子：画面上部任何明亮、平滑的地方（树冠之间的天空也算，不必和顶端连通）
-  let seedL = 0, seedN = 0;
-  for (let c = 0; c < cols * Math.ceil(rows * 0.7); c++) if (lumC(c) > 0.45 && d[c] < 0.3) { seedL += lumC(c); seedN++; }
-  seedL = seedN ? seedL / seedN : 1;
-  skyFloor = seedL - 0.2; // 天空只扩散到差不多亮的地方，不会吞掉灰色的地面
-  // 顶端天空的亮度：中段的区域要和它差不多亮才算天空（避免把明亮的海面当成天空）
-  let topL = 0, topN = 0; const topC = [0, 0, 0];
-  for (let c = 0; c < cols * Math.max(1, Math.ceil(rows * 0.12)); c++) if (lumC(c) > 0.45 && d[c] < 0.3) { topL += lumC(c); topN++; topC[0] += cm[c * 3]; topC[1] += cm[c * 3 + 1]; topC[2] += cm[c * 3 + 2]; }
-  topL = topN ? topL / topN : seedL;
-  if (topN) { topC[0] /= topN; topC[1] /= topN; topC[2] /= topN; }
-  const likeTop = (c) => !topN || Math.hypot(cm[c * 3] - topC[0], cm[c * 3 + 1] - topC[1], cm[c * 3 + 2] - topC[2]) / 441 < 0.07;
-  for (let c = 0; c < cols * Math.ceil(rows * 0.7); c++) {
-    const row = (c / cols) | 0, need = row < rows * 0.3 ? Math.max(0.45, seedL - 0.12) : Math.max(0.45, topL - 0.04);
-    if (lumC(c) > need && d[c] < 0.3 && (row < rows * 0.3 || likeTop(c))) { sky[c] = 1; stack.push(c); }
-  }
-  while (stack.length) {
-    const c = stack.pop(), x = c % cols, y = (c / cols) | 0;
-    for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
-      if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
-      const q = ny * cols + nx;
-      if (!sky[q] && cand(q)) { sky[q] = 1; stack.push(q); }
-    }
-  }
-  let skyCount = 0;
-  for (let c = 0; c < nC; c++) skyCount += sky[c];
-  const hasSky = skyCount > cols * 2;
-  let skyMeanL = 0;
-  for (let c = 0; c < nC; c++) if (sky[c]) skyMeanL += lumC(c);
-  skyMeanL /= skyCount || 1;
-  const cloudy = p.time === 'night';
-  // 天空参考色：把天空格的颜色向外扩散，填满整张网格
-  const ref = new Float32Array(nC * 3), known = new Uint8Array(nC);
-  for (let c = 0; c < nC; c++) if (sky[c]) { known[c] = 1; ref[c * 3] = cm[c * 3]; ref[c * 3 + 1] = cm[c * 3 + 1]; ref[c * 3 + 2] = cm[c * 3 + 2]; }
-  for (let it = 0; hasSky && it < cols + rows; it++) {
-    let changed = false;
-    const add = [];
-    for (let c = 0; c < nC; c++) {
-      if (known[c]) continue;
-      const x = c % cols, y = (c / cols) | 0;
-      let s0 = 0, s1 = 0, s2 = 0, n = 0;
-      for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) {
-        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
-        const q = ny * cols + nx;
-        if (known[q]) { s0 += ref[q * 3]; s1 += ref[q * 3 + 1]; s2 += ref[q * 3 + 2]; n++; }
-      }
-      if (n) add.push([c, s0 / n, s1 / n, s2 / n]);
-    }
-    for (const [c, a, b, e] of add) { known[c] = 1; ref[c * 3] = a; ref[c * 3 + 1] = b; ref[c * 3 + 2] = e; changed = true; }
-    if (!changed) break;
-  }
-  // 每一列天空的最低处（树冠缝隙里的天空也算）
-  const bot = new Int32Array(cols).fill(-1);
-  for (let c = 0; c < nC; c++) if (sky[c]) bot[c % cols] = Math.max(bot[c % cols], (c / cols) | 0);
-  const botPx = new Float32Array(w);
-  let hSum = 0, hN = 0;
-  for (let x = 0; x < cols; x++) {
-    let m = -1;
-    for (let k = -2; k <= 2; k++) if (x + k >= 0 && x + k < cols) m = Math.max(m, bot[x + k]);
-    botPx[x] = m < 0 ? -1 : (m + 3) * cs; // 先存每列，下面再插值成平滑的边界
-    if (bot[x] >= 0) { hSum += (bot[x] + 1) * cs; hN++; }
-  }
-  for (let x = 0; x < cols; x++) if (botPx[x] < 0) botPx[x] = hN ? hSum / hN : 0; // 被树冠挡住的列：用平均地平线
-  const colB = Array.from(botPx.subarray(0, cols));
-  for (let xx = 0; xx < w; xx++) {
-    const f = clamp(xx / cs - 0.5, 0, cols - 1), a = Math.floor(f), b = Math.min(cols - 1, a + 1);
-    botPx[xx] = colB[a] + (colB[b] - colB[a]) * (f - a);
-  }
-  const horizon = hN ? hSum / hN : h * 0.4;
+  // 地平线：最后一行还有不少天空的地方（只用来铺夜空的渐变）
+  let horizon = h * 0.4;
+  for (let y = h - 1; y > 0; y -= 2) { let n = 0; for (let x = 0; x < w; x += 4) n += skyA[y * w + x] > 0.5; if (n > w / 4 * 0.15) { horizon = Math.max(h * 0.3, y + 1); break; } }
+  let skyMeanL = 0, skyN = 0;
+  for (let i = 0; i < N; i += 5) if (skyA[i] > 0.5) { skyMeanL += gray[i]; skyN++; }
+  skyMeanL = skyN ? skyMeanL / skyN : 0.7;
+  const hasSky = skyN > N / 5 * 0.03;
 
-  const N = w * h;
-  const obj = new Uint8Array(N), lum = new Float32Array(N), skyA = new Float32Array(N), lit = new Float32Array(N * 3), near = new Float32Array(N), skyRGB = new Uint8Array(N * 3);
+  const obj = new Uint8Array(N), lum = new Float32Array(N), lit = new Float32Array(N * 3), near = new Float32Array(N), skyRGB = new Uint8Array(N * 3);
   const stops = SKY_STOPS[p.time] || SKY_STOPS.dusk;
-  const warm = p.grass === 'warm';
+  const warm = p.grass === 'warm', cloudy = p.time === 'night';
   for (let y = 0; y < h; y++) {
     const fy = y / cs - 0.5, y0 = clamp(Math.floor(fy), 0, rows - 1), y1 = Math.min(rows - 1, y0 + 1), ty = clamp(fy - y0, 0, 1);
     const col = skyAt(stops, y / horizon);
     for (let x = 0; x < w; x++) {
       const i = y * w + x, k = i * 4;
-      const R = data[k] / 255, G = data[k + 1] / 255, B = data[k + 2] / 255, L = R * 0.299 + G * 0.587 + B * 0.114;
-      const cx = Math.min(cols - 1, (x / cs) | 0), cy = Math.min(rows - 1, (y / cs) | 0), c = cy * cols + cx;
-      // 天空遮罩（像素级，所以枝条的边缘是锐利的）
-      if (hasSky && y < botPx[x]) {
-        const refL = (ref[c * 3] * 0.299 + ref[c * 3 + 1] * 0.587 + ref[c * 3 + 2] * 0.114) / 255;
-        skyA[i] = smooth(sky[c] ? -0.2 : -0.12, sky[c] ? -0.1 : -0.05, L - refL);
-        if (skyA[i] < 0.5) obj[i] = 1; // 天空里比天空暗的东西：枝条、树冠
-      }
-      // 闪光照到时的颜色：暖 = 饱和的黄绿；冷 = 浅灰绿
+      const R = data[k] / 255, G = data[k + 1] / 255, B = data[k + 2] / 255, L = gray[i];
+      if (skyA[i] < 0.5) obj[i] = 1;
       let r2, g2, b2;
       if (warm) {
         r2 = L + (R - L) * 1.35; g2 = L + (G - L) * 1.35; b2 = L + (B - L) * 1.35;
         r2 *= 1.02; g2 *= 1.1; b2 *= 0.62;
       } else {
-        r2 = L + (R - L) * 0.45; g2 = L + (G - L) * 0.45; b2 = L + (B - L) * 0.45;
+        const sat = 0.45 + 0.85 * gW[y]; // 地面保留颜色（草绿、沙色）
+        r2 = L + (R - L) * sat; g2 = L + (G - L) * sat; b2 = L + (B - L) * sat;
         r2 = r2 * 0.9 + 0.03; g2 = g2 * 1.0 + 0.04; b2 = b2 * 1.02 + 0.05;
       }
       lum[i] = L;
       lit[i * 3] = clamp(r2, 0.01, 1); lit[i * 3 + 1] = clamp(g2, 0.01, 1); lit[i * 3 + 2] = clamp(b2, 0.01, 1);
-      // 细节密度（双线性插值，边缘平滑）
       const fx = x / cs - 0.5, x0 = clamp(Math.floor(fx), 0, cols - 1), x1 = Math.min(cols - 1, x0 + 1), tx = clamp(fx - x0, 0, 1);
-      near[i] = (d[y0 * cols + x0] * (1 - tx) + d[y0 * cols + x1] * tx) * (1 - ty) + (d[y1 * cols + x0] * (1 - tx) + d[y1 * cols + x1] * tx) * ty;
-      // 天空颜色：渐变 + 一点点原本的明暗（云）+ 噪点
-      const lv = cloudy ? clamp((L - skyMeanL) * 2.6, -0.6, 1.4) + (r() - 0.5) * 0.06 : (L - lumC(c)) * 0.25 + (r() - 0.5) * 0.05; // 夜云：保留原本的云
+      const det = (d[y0 * cols + x0] * (1 - tx) + d[y0 * cols + x1] * tx) * (1 - ty) + (d[y1 * cols + x0] * (1 - tx) + d[y1 * cols + x1] * tx) * ty;
+      near[i] = clamp(det * 0.6 + skyNear[i] * 0.8); // 有纹理、被天空包围 → 更容易被烧白
+      // 夜空：渐变 + 原本云的明暗 + 噪点
+      const lv = cloudy ? clamp((L - skyMeanL) * 2.6, -0.6, 1.4) + (r() - 0.5) * 0.06 : (L - skyMeanL) * 0.35 + (r() - 0.5) * 0.05;
       skyRGB[i * 3] = clamp(col[0] * (1 + lv), 0, 255); skyRGB[i * 3 + 1] = clamp(col[1] * (1 + lv), 0, 255); skyRGB[i * 3 + 2] = clamp(col[2] * (1 + lv), 0, 255);
     }
   }
@@ -1569,13 +1622,13 @@ function buildFlash(src, p) {
       }
     }
   }
-  // 默认闪光点：非天空、细节最集中、靠近画面中间的地方
-  let fx0 = 0.5, fy0 = 0.6, best = -1;
-  for (let cy = 2; cy < rows - 2; cy++) for (let cx = 2; cx < cols - 2; cx++) {
-    let s2 = 0;
-    for (let a = -2; a <= 2; a++) for (let b = -2; b <= 2; b++) { const q = (cy + a) * cols + cx + b; s2 += d[q] * (1 - sky[q]); }
-    s2 *= 1 - 0.6 * Math.abs(cx / cols - 0.5) - 0.3 * Math.abs(cy / rows - 0.6);
-    if (s2 > best) { best = s2; fx0 = (cx + 0.5) / cols; fy0 = (cy + 0.5) / rows; }
+  // 默认闪光点：天空前面、纹理最多、靠近画面中间的地方
+  let fx0 = 0.5, fy0 = 0.55, bestS = -1;
+  const st = Math.max(4, Math.round(Math.max(w, h) / 40));
+  for (let y = st; y < h - st; y += st) for (let x = st; x < w - st; x += st) {
+    const i = y * w + x;
+    const v = near[i] * sil[i] * (1 - skyA[i]) * (1 - 0.6 * Math.abs(x / w - 0.5) - 0.3 * Math.abs(y / h - 0.5));
+    if (v > bestS) { bestS = v; fx0 = x / w; fy0 = y / h; }
   }
   // 前景：离镜头极近、被烧白又失焦的枝条（取自照片自己），从边缘框住画面
   let fg = null;
@@ -1617,43 +1670,206 @@ function buildFlash(src, p) {
     }
     fg = mkCanvas(w, h); fg.getContext('2d').putImageData(fd, 0, 0);
   }
-  return { skyA, lit, near, skyRGB, obj, lum, fx0, fy0, fg };
+  // 树干遮罩：边缘稍微柔一点；往下到终点前慢慢淡出，不留一条横切线
+  const trunkF = boxBlur(Float32Array.from(trunk), w, h, Math.max(1, Math.max(w, h) / 500));
+  {
+    const yEnd = ground < h ? Math.min(h, Math.round(ground + (h - ground) * 0.45)) : h, fadeL = Math.max(4, h * 0.06);
+    for (let y = 0; y < h; y++) { const f = 1 - smooth(yEnd - fadeL, yEnd, y); if (f < 1) for (let x = 0; x < w; x++) trunkF[y * w + x] *= f; }
+  }
+  // 纹理：和小范围平均亮度的差（烧白时保留树皮、枝叶的层次）
+  const texL = new Float32Array(N);
+  for (let i = 0; i < N; i++) texL[i] = clamp((gray[i] - mL[i]) * 5, -1, 1);
+  // —— 照片里有人：按真实的曝光过程来模拟直闪（见 composePersonFlash）——
+  let person = null;
+  if (src.person) {
+    person = buildPersonLight(src, src.person, skyA);
+    fx0 = person.fx0; fy0 = person.fy0; // 默认闪光点对准脸
+  }
+  let depthL = null;
+  if (src.depth && person && p.light === 'depth') { depthL = buildDepthLight(src, src.depth, skyA, person); fx0 = depthL.fx0; fy0 = depthL.fy0; }
+  return { skyA, lit, near, skyRGB, obj, lum, fx0, fy0, fg, sil, gW, gT, ground, trunk: trunkF, texL, T0, person, depthL };
 }
 
-function composeFlash(src, F, fxN, fyN, p, out, halo) {
-  const { w, h } = src, N = w * h;
-  const { skyA, lit, near, skyRGB, obj } = F;
-  const fx = fxN * w, fy = fyN * h, R = 0.17 * Math.max(w, h) * Math.sqrt(p.exposure), inv = 1 / (R * R);
-  const burn = F.burn || (F.burn = new Float32Array(N));
-  const ex = p.exposure, soft = p.burn === 'soft';
+
+// —— 人像直闪：模拟真实的曝光，而不是把人涂白 ——
+// 1. 照片转成线性光，当作每样东西的反光率（皮肤亮、头发暗）
+// 2. 人物蒙版按照片的边缘修细（引导滤波），再算出身体“鼓起来”的形状：中间正对闪光，边缘侧对
+// 3. 每个像素收到的闪光 = 强度 × 距离衰减 × 表面朝向；人近、背景远
+// 4. 结果 = (夜里的环境光 + 闪光) × 反光率，再用胶片曲线慢慢推到白：反光强的皮肤先过曝，头发、深色衣服留下纹理
+const toLin = new Float32Array(256);
+for (let i = 0; i < 256; i++) { const c = i / 255; toLin[i] = c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
+const toSrgb = new Uint8Array(4097);
+for (let i = 0; i <= 4096; i++) { const c = i / 4096; toSrgb[i] = Math.round(255 * (c <= 0.0031308 ? c * 12.92 : 1.055 * Math.pow(c, 1 / 2.4) - 0.055)); }
+
+function guidedFilter(I, P, w, h, r, eps) {
+  const N = w * h, IP = new Float32Array(N), II = new Float32Array(N);
+  for (let i = 0; i < N; i++) { IP[i] = I[i] * P[i]; II[i] = I[i] * I[i]; }
+  const mI = boxBlur(I, w, h, r), mP = boxBlur(P, w, h, r), mIP = boxBlur(IP, w, h, r), mII = boxBlur(II, w, h, r);
+  const A = new Float32Array(N), B = new Float32Array(N);
+  for (let i = 0; i < N; i++) { const v = mII[i] - mI[i] * mI[i], a = (mIP[i] - mI[i] * mP[i]) / (v + eps); A[i] = a; B[i] = mP[i] - a * mI[i]; }
+  const mA = boxBlur(A, w, h, r), mB = boxBlur(B, w, h, r), q = new Float32Array(N);
+  for (let i = 0; i < N; i++) q[i] = clamp(mA[i] * I[i] + mB[i]);
+  return q;
+}
+
+function buildPersonLight(src, P, skyA) {
+  const { w, h, data, gray } = src, N = w * h, mx = Math.max(w, h);
+  const alb = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) { alb[i * 3] = toLin[data[i * 4]]; alb[i * 3 + 1] = toLin[data[i * 4 + 1]]; alb[i * 3 + 2] = toLin[data[i * 4 + 2]]; }
+  // 蒙版贴着照片里真实的边缘（头发丝、肩膀），不是 256 格放大后的锯齿
+  const m = guidedFilter(gray, P, w, h, Math.max(2, mx / 160), 2e-3);
+  // 身体的“厚度”：越靠近蒙版中心越厚 → 越正对闪光；边缘（耳朵、肩膀、手臂外侧）侧对，受光少
+  const dome = boxBlur(boxBlur(m, w, h, mx / 22), w, h, mx / 22);
+  const facing = new Float32Array(N);
+  for (let i = 0; i < N; i++) facing[i] = Math.sqrt(clamp(dome[i] / 0.55));
+  // 默认闪光点：头（人的最上面 20% 的中心）
+  let top = h, bot = 0;
+  for (let i = 0; i < N; i++) if (P[i] > 0.5) { const y = (i / w) | 0; if (y < top) top = y; if (y > bot) bot = y; }
+  const headEnd = top + (bot - top) * 0.2;
+  let sx = 0, sy = 0, sn = 0;
+  for (let y = top; y < headEnd; y++) for (let x = 0; x < w; x++) if (P[y * w + x] > 0.5) { sx += x; sy += y; sn++; }
+  // 人的大小（用来定闪光衰减的尺度：人越大越近）
+  let area = 0; for (let i = 0; i < N; i++) area += m[i];
+  return { alb, m, facing, sky: skyA, size: Math.sqrt(area / N), fx0: sn ? sx / sn / w : 0.5, fy0: sn ? sy / sn / h : 0.35 };
+}
+
+
+// —— 深度重打光：在镜头位置放一个虚拟闪光灯，对整张照片按真实光学来打光 ——
+// 每个像素：离镜头多远（深度模型估出）、面朝哪里（从深度的起伏算出），收到的光 = 强度 × 朝向 ÷ 距离²
+function buildDepthLight(src, D, skyA, person) {
+  const { w, h, data } = src, N = w * h, mx = Math.max(w, h);
+  const alb = person ? person.alb : new Float32Array(N * 3);
+  if (!person) for (let i = 0; i < N; i++) { alb[i * 3] = toLin[data[i * 4]]; alb[i * 3 + 1] = toLin[data[i * 4 + 1]]; alb[i * 3 + 2] = toLin[data[i * 4 + 2]]; }
+  const ds = boxBlur(D, w, h, Math.max(1, mx / 400));
+  // 视差 → 距离：最近 = 1；天空（视差接近 0）当作无限远
+  // 指数映射：相对视差差 0.5 ≈ 远 3.5 倍（真实场景里人 1 米、身后的墙 3~4 米）
+  const dist = new Float32Array(N);
+  for (let i = 0; i < N; i++) dist[i] = ds[i] < 0.02 ? 1e3 : Math.exp(4 * (1 - ds[i]));
+  // 表面朝向：深度的坡度越大，越侧对镜头
+  const dn = boxBlur(ds, w, h, Math.max(2, mx / 160)), st = Math.max(1, Math.round(mx / 300)), K = mx * 2.2;
+  const nx = new Float32Array(N), ny = new Float32Array(N), nz = new Float32Array(N);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    const gx = (dn[y * w + Math.min(w - 1, x + st)] - dn[y * w + Math.max(0, x - st)]) / (2 * st) * K;
+    const gy = (dn[Math.min(h - 1, y + st) * w + x] - dn[Math.max(0, y - st) * w + x]) / (2 * st) * K;
+    const l = Math.hypot(gx, gy, 1); nx[i] = gx / l; ny[i] = gy / l; nz[i] = 1 / l;
+  }
+  // 默认闪光点：最近的那片（有人就对准脸）
+  let fx0 = 0.5, fy0 = 0.5;
+  if (person) { fx0 = person.fx0; fy0 = person.fy0; } else {
+    let sx = 0, sy = 0, sn = 0;
+    for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2) { const v = ds[y * w + x]; if (v > 0.85) { sx += x; sy += y; sn++; } }
+    if (sn) { fx0 = sx / sn / w; fy0 = sy / sn / h; }
+  }
+  return { alb, ds, dist, nx, ny, nz, sky: skyA, fx0, fy0, m: person ? person.m : null };
+}
+
+
+function depthLightX(src, DL, fxN, fyN, p, X, S, amb) {
+  const { w, h } = src, mx = Math.max(w, h), f = mx * 0.95, cx = w / 2, cy = h / 2;
+  const { alb, ds, dist, nx, ny, nz, sky } = DL;
+  // 闪光灯在镜头上方一点点；“对准”的方向 = 手指指的地方（像一个很宽的聚光灯）
+  const ai = Math.round(fyN * (h - 1)) * w + Math.round(fxN * (w - 1));
+  const d0 = Math.min(dist[ai], 8), ax = (fxN * w - cx) / f, ay = (fyN * h - cy) / f, al = Math.hypot(ax, ay, 1);
+  const Lx = 0, Ly = -0.06, Lz = 0;
+  const sOn = p.shadow === '1', ox = Math.round(w * 0.004), oy = Math.round(-h * 0.012); // 闪光在镜头上方 → 影子落在物体下后方
   for (let y = 0; y < h; y++) {
-    const dy2 = (y - fy) * (y - fy) * 0.36;
     for (let x = 0; x < w; x++) {
-      const i = y * w + x, fall = 1 / (1 + ((x - fx) * (x - fx) + dy2) * inv);
-      const sc = obj[i] ? ex * (0.32 + 1.25 * fall) * (0.5 + 0.5 * smooth(0.08, 0.3, near[i])) : fall * ex * (0.2 + 0.6 * near[i]); // 有纹理的实体（枝干）更容易发光，平的大块（房子）不容易 // 只烧近处的实体，不烧本来就亮的背景
-      burn[i] = (soft ? smooth(0.42, 1.0, sc) * 0.8 : smooth(0.5, 0.6, sc)) * (1 - skyA[i]);
+      const i = y * w + x, D = dist[i];
+      let E = 0;
+      if (D < 500) {
+        const rx = (x - cx) / f, ry = (y - cy) / f;
+        const Px = rx * D, Py = ry * D, Pz = D;
+        let lx = Lx - Px, ly = Ly - Py, lz = Lz - Pz; const ll = Math.hypot(lx, ly, lz); lx /= ll; ly /= ll; lz /= ll;
+        // 法线朝镜头：nz 指向镜头（-z）
+        const cos = Math.max(0, nx[i] * lx + ny[i] * ly - nz[i] * lz);
+        const ca = (rx * ax + ry * ay + 1) / (Math.hypot(rx, ry, 1) * al), spot = Math.exp(-(1 - ca) * 40); // 聚光：对准的地方最亮
+        let sh = 0;
+        if (sOn) { const sx = x - ox, sy = y - oy; if (sx >= 0 && sx < w && sy >= 0 && sy < h) sh = smooth(0.04, 0.12, ds[sy * w + sx] - ds[i]); }
+        E = S * (d0 * d0) / (ll * ll) * (0.15 + 0.85 * cos) * (0.12 + 0.88 * spot) * (1 - 0.92 * sh);
+      }
+      const ambK = amb * (1 - 0.5 * (sky ? sky[i] : 0));
+      X[i * 3] = alb[i * 3] * (ambK * 0.8 + E * 1.05);
+      X[i * 3 + 1] = alb[i * 3 + 1] * (ambK * 0.95 + E * 0.98);
+      X[i * 3 + 2] = alb[i * 3 + 2] * (ambK * 1.3 + E * 0.86);
     }
   }
-  // 影子：闪光在左，影子往右（和闪光点相对画面中心的方向相反）
-  const sOn = p.shadow === '1';
-  const ox = Math.round((0.5 - fxN) * w * 0.16 + w * 0.025), oy = Math.round(h * 0.012);
+}
+
+function composePersonFlash(src, F, fxN, fyN, p, out, burn) {
+  const { w, h } = src, mx = Math.max(w, h), N = w * h;
+  const DL = F.depthL, P = F.person || DL;
+  const { alb, sky } = P, m = P.m, facing = F.person ? F.person.facing : null, size = F.person ? F.person.size : 0.5;
+  const ex = p.exposure, soft = p.burn === 'soft';
+  const S = (soft ? 10 : 30) * ex; // 闪光强度：剪影 = 狠狠过曝好几档，柔光 = 刚好过曝
+  const Rf = mx * (0.16 + 0.26 * size);         // 闪光在画面上的衰减尺度
+  const amb = 0.006;                            // 夜里的环境光：远处几乎全黑
+  const fx = fxN * w, fy = fyN * h;
+  const sOn = p.shadow === '1', ox = Math.round((0.5 - fxN) * w * 0.05 + w * 0.012), oy = Math.round(h * 0.012);
+  // 1. 每个像素收到的光（线性光，可以超过 1）
+  const X = P.X || (P.X = new Float32Array(N * 3));
+  if (DL) depthLightX(src, DL, fxN, fyN, p, X, S, amb);
+  else for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x, mi = m[i];
+      const dx = x - fx, dy = (y - fy) * 0.8, E = 1 / (1 + (dx * dx + dy * dy) / (Rf * Rf));
+      let sh = 0;
+      if (sOn && mi < 0.5) { const sx = x - ox, sy = y - oy; if (sx >= 0 && sx < w && sy >= 0 && sy < h) sh = m[sy * w + sx]; }
+      const Ep = S * E * (0.25 + 0.75 * facing[i]) * smooth(0.25, 0.85, mi);
+      const Eb = S * 0.002 * E * (1 - mi) * (1 - 0.9 * sh) * (1 - 0.9 * sky[i]);
+      const Ef = Ep + Eb;
+      // 闪光略偏暖（胶片），环境光略偏冷
+      X[i * 3] = alb[i * 3] * (amb * 0.8 + Ef * 1.05);
+      X[i * 3 + 1] = alb[i * 3 + 1] * (amb * 0.95 + Ef * 0.98);
+      X[i * 3 + 2] = alb[i * 3 + 2] * (amb * 1.3 + Ef * 0.86);
+    }
+  }
+  // 2. 光晕：把“太亮”的光（超过胶片能装下的部分）缩小后按三种半径散开，再加回去。
+  //    小半径 = 镜头的柔光；中半径 = 胶片晕光（偏暖橙）；大半径 = 整个人罩在一团光里、溢到背景上（光包边）
+  const d = 4, sw = Math.ceil(w / d), shh = Math.ceil(h / d), SN = sw * shh;
+  const br = [new Float32Array(SN), new Float32Array(SN), new Float32Array(SN)];
+  for (let y = 0; y < shh; y++) for (let x = 0; x < sw; x++) {
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let yy = y * d; yy < Math.min(h, y * d + d); yy += 2) for (let xx = x * d; xx < Math.min(w, x * d + d); xx += 2) {
+      const i = (yy * w + xx) * 3; r += Math.max(0, X[i] - 0.5); g += Math.max(0, X[i + 1] - 0.5); b += Math.max(0, X[i + 2] - 0.5); n++;
+    }
+    const o = y * sw + x; br[0][o] = r / n; br[1][o] = g / n; br[2][o] = b / n;
+  }
+  const blur2 = (a, r) => boxBlur(boxBlur(a, sw, shh, r), sw, shh, r);
+  const k = 0.2 + 0.7 * p.halo;
+  const radii = [mx / d / 90, mx / d / 32, mx / d / 11], wts = [0.3, 0.3, 0.32];
+  const G = [new Float32Array(SN), new Float32Array(SN), new Float32Array(SN)];
+  const halC = [1.0, 0.5, 0.22]; // 胶片晕光：中半径那层偏暖橙
+  radii.forEach((r, s) => {
+    for (let c = 0; c < 3; c++) {
+      const bl = blur2(br[c], Math.max(1, r)), wt = wts[s] * k;
+      for (let o = 0; o < SN; o++) G[c][o] += bl[o] * wt * (s === 1 ? halC[c] * 1.4 : 1);
+    }
+  });
+  // 3. 合成：光晕加回去 → 胶片曲线 → 高光褪色成白
   const u32 = new Uint32Array(out.data.buffer);
   for (let y = 0; y < h; y++) {
-    const dy2 = (y - fy) * (y - fy) * 0.36, sy = y - oy;
+    const gy = Math.min(shh - 1, Math.max(0, (y + 0.5) / d - 0.5)), y0 = gy | 0, y1 = Math.min(shh - 1, y0 + 1), ty = gy - y0;
     for (let x = 0; x < w; x++) {
-      const i = y * w + x, bn = burn[i], sa = skyA[i];
-      let sh = 0;
-      if (sOn && bn < 0.99) { const sx = x - ox; if (sx >= 0 && sx < w && sy >= 0 && sy < h) sh = burn[sy * w + sx]; }
-      const fall = 1 / (1 + ((x - fx) * (x - fx) + dy2) * inv);
-      const gain = 3.6 * ex * fall * fall * (1 - 0.92 * sh * (1 - bn));
-      let r2 = 1 - Math.exp(-lit[i * 3] * gain) + 0.006, g2 = 1 - Math.exp(-lit[i * 3 + 1] * gain) + 0.01, b2 = 1 - Math.exp(-lit[i * 3 + 2] * gain) + 0.02;
-      // 被烧掉的主体：平的白，边缘带一点暖粉
-      r2 += (1 - r2) * bn; g2 += (0.985 - g2) * bn; b2 += (0.975 - b2) * bn;
-      const k = sa * (1 - bn);
-      const R2 = r2 * 255 * (1 - k) + skyRGB[i * 3] * k, G2 = g2 * 255 * (1 - k) + skyRGB[i * 3 + 1] * k, B2 = b2 * 255 * (1 - k) + skyRGB[i * 3 + 2] * k;
-      u32[i] = 0xff000000 | (Math.min(255, B2) << 16) | (Math.min(255, G2) << 8) | Math.min(255, R2);
+      const gx = Math.min(sw - 1, Math.max(0, (x + 0.5) / d - 0.5)), x0 = gx | 0, x1 = Math.min(sw - 1, x0 + 1), tx = gx - x0;
+      const i = y * w + x, o00 = y0 * sw + x0, o01 = y0 * sw + x1, o10 = y1 * sw + x0, o11 = y1 * sw + x1;
+      const t = [0, 0, 0];
+      for (let c = 0; c < 3; c++) {
+        const g = c === 0 ? G[0] : c === 1 ? G[1] : G[2];
+        const gl = (g[o00] * (1 - tx) + g[o01] * tx) * (1 - ty) + (g[o10] * (1 - tx) + g[o11] * tx) * ty;
+        t[c] = 1 - Math.exp(-(X[i * 3 + c] + gl) * 1.5);
+      }
+      // 一个通道快满的时候，其它通道也被带上去：颜色慢慢褪成白（不会出现饱和的色块）
+      const tm = Math.max(t[0], t[1], t[2]), sd = smooth(0.5, 0.97, tm) * 0.85;
+      const r = t[0] + (tm - t[0]) * sd, g = t[1] + (tm - t[1]) * sd, b = t[2] + (tm - t[2]) * sd;
+      u32[i] = 0xff000000 | (toSrgb[(b * 4096) | 0] << 16) | (toSrgb[(g * 4096) | 0] << 8) | toSrgb[(r * 4096) | 0];
+      burn[i] = 0; // 光晕已经在上面算过了
     }
   }
+}
+
+function writeHalo(src, burn, halo) {
+  const { w, h } = src;
   // 光晕的来源：被烧掉的部分（低分辨率）
   const hw = halo.width, hh = halo.height, sx = w / hw, sy2 = h / hh;
   const hc = halo.getContext('2d'), hid = hc.createImageData(hw, hh);
@@ -1666,26 +1882,99 @@ function composeFlash(src, F, fxN, fyN, p, out, halo) {
   hc.putImageData(hid, 0, 0);
 }
 
+function composeFlash(src, F, fxN, fyN, p, out, halo) {
+  const { w, h } = src, N = w * h;
+  const { skyA, lit, near, skyRGB, obj, sil, gW, gT, ground, trunk, texL, T0, lum } = F;
+  const dim = null, pm = null;
+  const fx = fxN * w, fy = fyN * h, R = 0.26 * Math.max(w, h) * Math.sqrt(p.exposure), inv = 1 / (R * R);
+  const R2 = 0.15 * Math.max(w, h) * Math.sqrt(p.exposure), inv2 = 1 / (R2 * R2); // 照亮的范围：比烧白小，远处的地面留在夜色里
+  const burn = F.burn || (F.burn = new Float32Array(N));
+  const ex = p.exposure, soft = p.burn === 'soft';
+  if (F.person || F.depthL) { composePersonFlash(src, F, fxN, fyN, p, out, burn); writeHalo(src, burn, halo); return; }
+  for (let y = 0; y < h; y++) {
+    const dy2 = (y - fy) * (y - fy) * 0.36;
+    // 地平线一带的东西在远处（远处的树林、建筑）：留成黑色剪影，除非闪光点就对着它
+    const far = ground < h ? smooth(ground - h * 0.22, ground - h * 0.03, y) * (1 - gW[y]) : 0;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x, d2 = (x - fx) * (x - fx) + dy2, fall = 1 / (1 + d2 * inv), farK = 1 - 0.92 * far * (1 - 1 / (1 + d2 * inv2 * 5));
+      const sc = obj[i] ? ex * (0.42 + 1.2 * fall) * (0.55 + 0.45 * smooth(0.08, 0.3, near[i])) * Math.max(trunk[i], smooth(0, 0.35, sil[i]) * (0.55 + 0.45 * sil[i]) * farK) : fall * ex * (0.2 + 0.6 * near[i]) * 0.6; // 有纹理的实体（枝干）更容易发光，平的大块（房子）不容易 // 只烧近处的实体，不烧本来就亮的背景
+      burn[i] = (soft ? smooth(0.3, 1.0, sc) * 0.85 : smooth(0.38, 0.7, sc)) * (1 - skyA[i]); // 随距离慢慢衰减，不一刀切
+      if (pm) burn[i] = pm[i] * smooth(soft ? 0.72 : 0.64, soft ? 1.1 : 0.92, fall * ex) * (soft ? 0.85 : 1); // 人：脸（闪光正对处）烧成一团纯白，往外慢慢恢复头发、衣服的纹理
+    }
+  }
+  // 影子：闪光在左，影子往右（和闪光点相对画面中心的方向相反）
+  const sOn = p.shadow === '1';
+  const ox = Math.round(((0.5 - fxN) * w * 0.03 + w * 0.006) * (pm ? 2.5 : 1)), oy = Math.round(h * 0.005 * (pm ? 2 : 1)); // 贴着枝条的短影子；人的影子稍长
+  const u32 = new Uint32Array(out.data.buffer);
+  for (let y = 0; y < h; y++) {
+    const dy2 = (y - fy) * (y - fy) * 0.36, sy = y - oy;
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x, bn = burn[i], sa = skyA[i];
+      let sh = 0;
+      if (sOn && bn < 0.99 && gW[y] < 0.5) { const sx = x - ox; if (sx >= 0 && sx < w && sy >= 0 && sy < h) { const j = sy * w + sx; sh = (pm ? Math.max(burn[j], pm[j] * (1 - pm[i])) : burn[j]) * (1 - 2 * gW[y]); } } // 影子只落在后面的东西上，不落在地面
+      const fall = 1 / (1 + ((x - fx) * (x - fx) + dy2) * inv2);
+      // 地面：按离镜头的远近照亮（底部最亮），中间比两侧亮一点；地平线一带留成黑色剪影
+      const cx2 = (x / w - 0.5) * 2, gnd = gW[y] * 2.1 * ex * Math.pow(gT[y], 1.7) * (1 - 0.4 * cx2 * cx2);
+      const gain = Math.max(gnd, 3.6 * ex * fall * fall) * (1 - 0.92 * sh * (1 - bn)) * (dim ? 1 - 0.8 * dim[i] : 1); // 有人时，背景退进夜里
+      const gainP = pm ? Math.max(0.22 * ex * (1 - 0.92 * sh), pm[i] * ex * (1.2 + 3 * fall)) : gain; // 人被闪光打亮（越近越亮）；背景只剩一点夜里的环境光
+      let r2 = 1 - Math.exp(-lit[i * 3] * gainP) + 0.006, g2 = 1 - Math.exp(-lit[i * 3 + 1] * gainP) + 0.01, b2 = 1 - Math.exp(-lit[i * 3 + 2] * gainP) + 0.02;
+      // 被烧掉的主体：平的白，边缘带一点暖粉
+      // 像曲线把高光顶到白：大部分接近白，但保留原本的明暗和纹理（树皮、枝叶的层次）
+      const wv = clamp((soft ? 0.62 : 0.76) + (soft ? 0.38 : 0.24) * clamp(lum[i] / (0.8 * T0)) + (soft ? 0.14 : 0.09) * texL[i]);
+      const wv2 = pm ? wv + (1 - wv) * pm[i] : wv; // 人脸烧成纯白
+      r2 += (wv2 - r2) * bn; g2 += (wv2 * 0.985 - g2) * bn; b2 += (wv2 * 0.975 - b2) * bn;
+      const k = sa * (1 - bn);
+      const R2 = r2 * 255 * (1 - k) + skyRGB[i * 3] * k, G2 = g2 * 255 * (1 - k) + skyRGB[i * 3 + 1] * k, B2 = b2 * 255 * (1 - k) + skyRGB[i * 3 + 2] * k;
+      u32[i] = 0xff000000 | (Math.min(255, B2) << 16) | (Math.min(255, G2) << 8) | Math.min(255, R2);
+    }
+  }
+  // 倒影：被烧白、又站在地面上的东西，在它脚下的地面留一道淡淡的竖直倒影
+  if (p.reflect === '1' && gW[h - 1] > 0.5) {
+    const L = Math.round(h * 0.12);
+    for (let x = 0; x < w; x++) {
+      let yb = -1;
+      for (let y = h - 2; y > 0; y--) if (burn[y * w + x] > 0.5 && gW[y] > 0.3) { yb = y; break; }
+      if (yb < 0) continue;
+      for (let y = yb + 1; y < Math.min(h, yb + L); y++) {
+        const sy = 2 * yb - y; if (sy < 0) break;
+        const a = burn[sy * w + x] * 0.32 * (1 - (y - yb) / L);
+        if (a < 0.01) continue;
+        const i = y * w + x, c = u32[i];
+        const R0 = c & 255, G0 = (c >> 8) & 255, B0 = (c >> 16) & 255;
+        u32[i] = 0xff000000 | ((B0 + (250 - B0) * a) << 16) | ((G0 + (250 - G0) * a) << 8) | (R0 + (252 - R0) * a);
+      }
+    }
+  }
+  writeHalo(src, burn, halo);
+}
+
 const flashlight = {
   id: 'flashlight',
   name: 'Flashlight',
   zh: '闪光灯',
   animated: true,
   interactive: true,
-  hint: '移动手指对准闪光，点一下按快门',
+  hint: '移动手指对准闪光，点一下按快门 · 天空没认准就调「天空」',
   params: [
+    { key: 'light', label: '光照', options: [['depth', '真实'], ['classic', '经典']], def: 'depth' },
     { key: 'time', label: '时刻', options: [['dusk', '暮色'], ['blue', '蓝调'], ['night', '夜云']], def: 'dusk' },
+    { key: 'sky', label: '天空', min: 0, max: 1, step: 0.05, def: 0.5 },
     { key: 'burn', label: '主体', options: [['flat', '剪影'], ['soft', '柔光']], def: 'flat' },
-    { key: 'fore', label: '前景', options: [['1', '有'], ['0', '无']], def: '1' },
+    { key: 'fore', label: '前景', options: [['0', '无'], ['1', '有']], def: '0' },
     { key: 'exposure', label: '曝光', min: 0.5, max: 2, step: 0.05, def: 1 },
     { key: 'halo', label: '光晕', min: 0, max: 1, step: 0.05, def: 0.6 },
     { key: 'grass', label: '草色', options: [['cool', '冷'], ['warm', '暖']], def: 'cool' },
     { key: 'shadow', label: '影子', options: [['1', '有'], ['0', '无']], def: '1' },
+    { key: 'reflect', label: '倒影', options: [['0', '无'], ['1', '有']], def: '0' },
     { key: 'grain', label: '颗粒', min: 0, max: 1, step: 0.05, def: 0.5 },
   ],
   render({ ctx, src, t, p, state }) {
     const { w, h } = src;
-    const bk = keyOf({ id: src.id, t: p.time, g: p.grass, f: p.fore });
+    // 人像蒙版是异步的：第一次先按普通做法出图，蒙版好了再重建一次
+    // 有人的照片才加载深度模型（约 40MB）；首页粒子树的滤镜格不加载任何模型
+    if (!src.noML && src.person === undefined && !src.personP) requestPersonMask(src).then((m) => { src.person = m || false; });
+    if (!src.noML && src.person && p.light === 'depth' && src.depth === undefined && !src.depthP) requestDepth(src).then((d) => { src.depth = d || false; });
+    const bk = keyOf({ id: src.id, t: p.time, g: p.grass, f: p.fore, s: p.sky, pm: src.person ? 1 : 0, dp: src.depth && p.light === 'depth' ? 1 : 0 });
     if (state.bk !== bk) {
       state.bk = bk;
       state.F = buildFlash(src, p);
@@ -1701,7 +1990,7 @@ const flashlight = {
     const pt = state.pointer;
     if (pt) { state.pos.x += (pt.x - state.pos.x) * 0.18; state.pos.y += (pt.y - state.pos.y) * 0.18; }
     if (pt && pt.down && pt.down !== state.lastDown) { state.lastDown = pt.down; state.burstAt = pt.down; }
-    const ck = keyOf({ bk, x: Math.round(state.pos.x * 400), y: Math.round(state.pos.y * 400), e: p.exposure, s: p.shadow, b: p.burn });
+    const ck = keyOf({ bk, x: Math.round(state.pos.x * 400), y: Math.round(state.pos.y * 400), e: p.exposure, s: p.shadow, b: p.burn, r: p.reflect });
     if (state.ck !== ck) {
       state.ck = ck;
       composeFlash(src, state.F, Math.round(state.pos.x * 400) / 400, Math.round(state.pos.y * 400) / 400, p, state.img, state.halo);
